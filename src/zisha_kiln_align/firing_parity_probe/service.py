@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import math
 import random
+import tempfile
 import time
 import tracemalloc
 from decimal import Decimal
+from pathlib import Path
 from typing import Sequence
 
 from ..clay_shrink_scale.contracts import ClayScaleConfig
@@ -201,16 +203,105 @@ class FiringParityProbeService:
             dec_out = gate.evaluate_cycle(gate.compute_shard_metrics(norm_out, restored), 0, self._rule_version)
             quarantine_ok = "car-99" in dec_out.quarantined_cars
 
+            receipt_ok, cycle_ok, grouping_ok = self.run_cycle_resume_check()
+
             all_ok = all([
                 parity.all_match, rollback_fenced, discarded == 1,
                 retraction_exact, idempotent_ok, conflict_rejected, quarantine_ok,
+                receipt_ok, cycle_ok, grouping_ok,
             ])
             return FaultReplayReport(
                 parity.all_match, rollback_fenced, discarded, retraction_exact,
                 idempotent_ok, conflict_rejected, quarantine_ok, all_ok,
+                canonical_receipt_invariant=receipt_ok,
+                cycle_resume_matches_whole=cycle_ok,
+                grouping_decision_audited=grouping_ok,
             )
         finally:
             ledger.close()
+
+    def run_cycle_resume_check(self) -> tuple[bool, bool, bool]:
+        """Verify restart-safe chunk resume, whole-kiln weight parity, and grouping audit."""
+        # Lazy import: pipeline imports this probe module at package load time.
+        from ..pipeline import ZishaKilnPipeline
+
+        samples = self.generate_synthetic_kiln_samples(num_items=36, seed=31337)
+        cutoff = 1700010000
+        chunks = [tuple(samples[i::3]) for i in range(3)]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "cycle_resume.sqlite3"
+            p1 = ZishaKilnPipeline(db_path=db_path)
+            try:
+                p1.submit_firing_cycle(
+                    "fault-chunk-0", list(chunks[0]), cutoff, 0,
+                    cycle_key="fault-cycle", grouping="auto",
+                )
+            finally:
+                p1.close()
+
+            p2 = ZishaKilnPipeline(db_path=db_path)
+            try:
+                # Remaining fragments arrive out of order after the restart.
+                p2.submit_firing_cycle(
+                    "fault-chunk-2", list(chunks[2]), cutoff, 0,
+                    cycle_key="fault-cycle", grouping="auto",
+                )
+                p2.submit_firing_cycle(
+                    "fault-chunk-1", list(chunks[1]), cutoff, 0,
+                    cycle_key="fault-cycle", grouping="auto",
+                )
+                final = p2.finalize_cycle(
+                    "fault-cycle", grouping="auto",
+                    schedule_context={"schedule_urgency": "0.90"},
+                )
+                state = p2.get_ledger_state()
+                grouping_ok = (
+                    len(state["car_grouping_decisions"]) >= 1
+                    and bool(state["car_grouping_decisions"][-1]["reason_code"])
+                    and bool(state["car_grouping_decisions"][-1]["rationale"])
+                    and state["cycles"][-1]["status"] == "finalized"
+                )
+            finally:
+                p2.close()
+
+        ref = ZishaKilnPipeline(db_path=":memory:")
+        try:
+            ref_res = ref.submit_firing_cycle(
+                "fault-cycle-whole", samples, cutoff, 0, micro_batch_size=6
+            )
+        finally:
+            ref.close()
+
+        cycle_ok = (
+            tuple(final.model_state.weights) == tuple(ref_res.model_state.weights)
+            and final.model_state.bias == ref_res.model_state.bias
+            and final.digest_hash == ref_res.digest_hash
+            and final.mean_mse == ref_res.mean_mse
+            and final.receipt.generation == ref_res.receipt.generation == 1
+        )
+
+        # Empty slots and expired readings must not alter the booked receipt.
+        direct = ZishaKilnPipeline(db_path=":memory:")
+        try:
+            base = samples[:18]
+            r1 = direct.submit_firing_cycle("fault-direct-yao", base, cutoff, 0)
+            noise = [
+                KilnSampleRaw("car-empty", 0, "empty-slot", cutoff - 1, 15.0, 0.09, 1180.0, 8.0, 9.5, True),
+                KilnSampleRaw("car-future", 1, "expired", cutoff + 99, 16.0, 0.10, 1185.0, 9.0, 10.2),
+            ]
+            r2 = direct.submit_firing_cycle(
+                "fault-direct-yao", list(base) + noise, cutoff, 0
+            )
+            receipt_ok = (
+                r2.receipt.status == "idempotent_replay"
+                and r2.receipt.payload_hash == r1.receipt.payload_hash
+                and r2.receipt.generation == r1.receipt.generation
+            )
+        finally:
+            direct.close()
+
+        return receipt_ok, cycle_ok, grouping_ok
 
     def run_benchmark(self, total_items: int = 600, batches: int = 20) -> BenchmarkReport:
         """Measure micro-batch throughput, P95 latency, and tracemalloc peak KiB."""

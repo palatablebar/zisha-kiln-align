@@ -183,6 +183,13 @@ class WarpDriftGateService:
                     quarantined.add(m.kiln_car_id)
         return quarantined
 
+    def identify_quarantined_cars(
+        self,
+        metrics: Sequence[ShardWarpMetrics],
+    ) -> tuple[str, ...]:
+        """Return the deterministic set of kiln cars that would be quarantined."""
+        return tuple(sorted(self._identify_outliers(tuple(metrics))))
+
     def evaluate_cycle(
         self,
         metrics: Sequence[ShardWarpMetrics],

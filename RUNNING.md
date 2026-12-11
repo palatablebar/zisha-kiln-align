@@ -14,4 +14,6 @@ PYTHONPATH=src python3 -m unittest discover -s tests -p "test_*.py" -v
 PYTHONPATH=src python3 -m pytest -q
 ```
 
-请优先使用仓库自带的 CLI 子命令（如 `demo`/`run`、`bench`、`fuzz`/`fault-replay`）进行终端探测、压测与对抗验证；启动服务时直接沿用 README 里的本地命令，去掉 `docker compose exec -T app`。
+请优先使用仓库自带的 CLI 子命令（如 `demo`/`run`、`bench`、`fuzz`/`fault-replay`、`resume-demo`）进行终端探测、压测与对抗验证；启动服务时直接沿用 README 里的本地命令，去掉 `docker compose exec -T app`。
+
+`resume-demo` 会在临时 SQLite 文件上模拟“前半分片入账 → 关闭进程（停电）→ 新进程重开同一 WAL 库 → 乱序补齐剩余分片 → 整窑最终化”，并逐项断言重启续跑后的入账权重/摘要与一次性整窑参考一致、空匣钵与超期读数不改变回执、混车/分车取舍理由已写入账本。

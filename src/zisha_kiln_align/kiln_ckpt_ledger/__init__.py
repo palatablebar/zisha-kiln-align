@@ -2,6 +2,12 @@
 
 from .contracts import (
     CommitReceipt,
+    CycleChunkAck,
+    CycleChunkRecord,
+    CycleNotFoundError,
+    CycleSampleRecord,
+    CycleStateRecord,
+    GroupingDecisionRecord,
     IdempotencyPayloadConflictError,
     LedgerGenerationRecord,
     LedgerNotFoundError,
@@ -14,6 +20,12 @@ from .service import KilnCkptLedgerService
 
 __all__ = [
     "CommitReceipt",
+    "CycleChunkAck",
+    "CycleChunkRecord",
+    "CycleNotFoundError",
+    "CycleSampleRecord",
+    "CycleStateRecord",
+    "GroupingDecisionRecord",
     "IdempotencyPayloadConflictError",
     "KilnCkptLedgerService",
     "LedgerGenerationRecord",

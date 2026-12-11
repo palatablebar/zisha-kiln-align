@@ -9,17 +9,21 @@ If feature statistics and shrinkage model gradients depend on micro-batch size, 
 ## 2. Module Topology (Strict DAG)
 
 ```text
-kiln_car_intake
+kiln_car_intake (canonical.py: screened-content fingerprint)
    ├── clay_shrink_scale
    │       └── saggar_shard_fold
    │               └── firing_grad_step
    │                       ├── warp_drift_gate
    │                       └── kiln_ckpt_ledger
-   └───────────────────────────────────────┴── firing_parity_probe
+   ├── car_grouping_policy (schedule-vs-crosstalk decision)
+   └── kiln_cycle_resume (fragment accumulation + restart reassembly)
+           └── kiln_ckpt_ledger (cycle_state / cycle_chunks / cycle_samples /
+                                   car_grouping_decisions)
+   └───────────────────────────────────────────────────────────┴── firing_parity_probe
                                                        └── pipeline / http_api / cli
 ```
 
-Cross-module references are restricted to public package exports (`__init__.py`), immutable dataclasses (`contracts.py`), and service interfaces (`service.py`). No cyclic imports exist.
+Cross-module references are restricted to public package exports (`__init__.py`), immutable dataclasses (`contracts.py`), and service interfaces (`service.py`). No cyclic imports exist (the parity probe lazily imports the pipeline only inside the cycle-resume check).
 
 ## 3. Core Numerical Guarantees
 
@@ -44,6 +48,12 @@ State transitions execute inside `BEGIN IMMEDIATE` transactions with `PRAGMA jou
 - `firing_commits`: idempotent batch registry keyed by `batch_key` with `payload_hash` conflict detection.
 - `retracted_cars`: audit log of late kiln-car retractions bound to active generations.
 - `ledger_head`: singleton row tracking `(active_generation, epoch, rule_version)` for optimistic concurrency.
+
+### 3.7 Canonical Receipts and Crash-Safe Cycle Resume (`kiln_car_intake.canonical`, `kiln_cycle_resume`)
+The receipt hash is computed from screened canonical `MaskedSample` rows with scale-independent Decimal text, so padding/empty slots and causal-expired readings are structurally excluded from both training and idempotency identity. A kiln cycle accumulates idempotent content-hash fragments in `cycle_state`/`cycle_chunks`/`cycle_samples`; each chunk write is one `BEGIN IMMEDIATE` transaction with first-wins canonical-key deduplication. A restarted pipeline reassembles the identical canonical sample tuple from SQLite; finalization pins the cycle base generation and runs one whole-cycle step, making split/resume/out-of-order/padded deliveries converge on the whole-kiln weights and digest. Completing-fragment retries are deduplicated before finalization and re-finalization replays the original receipt.
+
+### 3.8 Mixed/Separate Car Grouping Trade-off (`car_grouping_policy`)
+The policy turns the operational choice between schedule speed (`mixed_cars`: one canonical fold across all cars) and crosstalk isolation (`separate_cars`: per-car folds merged) into a deterministic, versioned score. Schedule pressure comes from explicit urgency or deadline/work arithmetic; crosstalk risk is a weighted combination of robust MAD residual dispersion, warp-gate quarantine evidence (with a risk floor so outliers cannot be smoothed away), and fleet size. The verdict, numeric scores, stable reason code, and Chinese rationale are appended to `car_grouping_decisions` atomically with cycle finalization, so every scheduling-versus-isolation decision is queryable from the ledger ("账上查得到理由").
 
 ## 4. Cross-Module Rollback Propagation
 

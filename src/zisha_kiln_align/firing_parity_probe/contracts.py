@@ -63,6 +63,9 @@ class FaultReplayReport:
     conflict_rejected: bool
     quarantine_triggered: bool
     all_passed: bool
+    canonical_receipt_invariant: bool = True
+    cycle_resume_matches_whole: bool = True
+    grouping_decision_audited: bool = True
 
     def to_dict(self) -> dict[str, object]:
         """Serialize fault-replay verification report."""
@@ -74,6 +77,9 @@ class FaultReplayReport:
             "idempotent_replay_ok": self.idempotent_replay_ok,
             "conflict_rejected": self.conflict_rejected,
             "quarantine_triggered": self.quarantine_triggered,
+            "canonical_receipt_invariant": self.canonical_receipt_invariant,
+            "cycle_resume_matches_whole": self.cycle_resume_matches_whole,
+            "grouping_decision_audited": self.grouping_decision_audited,
             "all_passed": self.all_passed,
         }
 

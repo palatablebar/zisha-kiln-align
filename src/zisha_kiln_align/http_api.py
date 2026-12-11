@@ -7,8 +7,10 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 
+from .car_grouping_policy import CarGroupingContext, normalize_grouping_mode
 from .kiln_car_intake import KilnSampleRaw
 from .kiln_ckpt_ledger import (
+    CycleNotFoundError,
     IdempotencyPayloadConflictError,
     LedgerNotFoundError,
     OptimisticGenerationConflictError,
@@ -16,6 +18,42 @@ from .kiln_ckpt_ledger import (
 from .pipeline import ZishaKilnPipeline
 
 HandlerFn = Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]
+
+_CYCLE_KEY_FIELDS = (
+    "cycle_key", "cycle_id", "kiln_cycle_id", "kiln_cycle_key", "cycle_batch_key",
+    "cycle_no", "cycle_code", "kiln_cycle_no", "firing_cycle_id", "yao_ci_id",
+)
+_CYCLE_COMPLETE_FIELDS = (
+    "cycle_complete", "complete", "is_complete", "cycle_finalized",
+    "is_final", "final", "last_chunk", "is_last", "finish_cycle",
+)
+_GROUPING_FIELDS = ("grouping", "car_grouping", "processing_mode", "car_strategy", "mix_mode")
+_SCHEDULE_FIELDS = (
+    "schedule_pressure", "schedule_urgency", "urgency",
+    "schedule_deadline_ts", "deadline_ts", "now_ts",
+    "estimated_remaining_samples", "remaining_samples",
+    "estimated_throughput_per_sec", "throughput_per_sec",
+)
+
+
+def _first_present(payload: dict[str, Any], fields: tuple[str, ...]) -> Any:
+    for field in fields:
+        if field in payload and payload[field] is not None:
+            return payload[field]
+    return None
+
+
+def _extract_schedule_context(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Collect schedule/crosstalk signal fields into the policy context dict."""
+    nested = payload.get("schedule_context") or payload.get("schedule")
+    context: dict[str, Any] = dict(nested) if isinstance(nested, dict) else {}
+    for field in _SCHEDULE_FIELDS:
+        if field in payload and payload[field] is not None:
+            context[field] = payload[field]
+    for field in ("car_mean_residuals", "car_residuals", "car_metrics", "quarantined_cars", "car_ids", "car_sample_counts"):
+        if field in payload and payload[field] is not None:
+            context[field] = payload[field]
+    return context or None
 
 
 class KilnHttpApp:
@@ -30,6 +68,12 @@ class KilnHttpApp:
             ("GET", "/api/v1/ledger/state"): self._handle_ledger_state,
             ("POST", "/api/v1/ledger/rollback"): self._handle_ledger_rollback,
             ("POST", "/api/v1/parity/check"): self._handle_parity_check,
+            ("POST", "/api/v1/kiln-cycles/finalize"): self._handle_cycle_finalize,
+            ("POST", "/api/v1/kiln-cycle/finalize"): self._handle_cycle_finalize,
+            ("POST", "/api/v1/kiln-cycles/detail"): self._handle_cycle_detail,
+            ("GET", "/api/v1/kiln-cycles"): self._handle_cycle_list,
+            ("POST", "/api/v1/car-grouping/decide"): self._handle_grouping_decide,
+            ("GET", "/api/v1/car-grouping/decisions"): self._handle_grouping_decisions,
         }
 
     @property
@@ -62,7 +106,7 @@ class KilnHttpApp:
             IdempotencyPayloadConflictError,
         ) as exc:
             return int(HTTPStatus.CONFLICT), {"error": "conflict", "detail": str(exc)}
-        except LedgerNotFoundError as exc:
+        except (LedgerNotFoundError, CycleNotFoundError) as exc:
             return int(HTTPStatus.NOT_FOUND), {"error": "not_found", "detail": str(exc)}
         except (ValueError, KeyError, TypeError) as exc:
             return int(HTTPStatus.BAD_REQUEST), {"error": "bad_request", "detail": str(exc)}
@@ -97,6 +141,14 @@ class KilnHttpApp:
         micro_batch_size = int(mb_raw) if mb_raw is not None else None
         shard_by_car = bool(payload.get("shard_by_car", False))
 
+        cycle_key_raw = _first_present(payload, _CYCLE_KEY_FIELDS)
+        cycle_key = str(cycle_key_raw).strip() if cycle_key_raw is not None else None
+        complete_raw = _first_present(payload, _CYCLE_COMPLETE_FIELDS)
+        cycle_complete = bool(complete_raw) if complete_raw is not None else False
+        grouping_raw = _first_present(payload, _GROUPING_FIELDS)
+        grouping = normalize_grouping_mode(str(grouping_raw)) if grouping_raw is not None else None
+        schedule_context = _extract_schedule_context(payload)
+
         samples = [KilnSampleRaw.from_dict(item) for item in raw_list]
         result = self._pipeline.submit_firing_cycle(
             batch_key=batch_key,
@@ -105,6 +157,10 @@ class KilnHttpApp:
             expected_generation=expected_gen,
             micro_batch_size=micro_batch_size,
             shard_by_car=shard_by_car,
+            cycle_key=cycle_key,
+            cycle_complete=cycle_complete,
+            grouping=grouping,
+            schedule_context=schedule_context,
         )
         return int(HTTPStatus.OK), result.to_dict()
 
@@ -136,6 +192,53 @@ class KilnHttpApp:
             cycle_cutoff_ts=cutoff_ts,
         )
         return int(HTTPStatus.OK), report.to_dict()
+
+    def _handle_cycle_finalize(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Finalize a resumable kiln cycle into one whole-kiln ledger generation."""
+        cycle_key_raw = _first_present(payload, _CYCLE_KEY_FIELDS) or payload.get("batch_key")
+        if not cycle_key_raw or not str(cycle_key_raw).strip():
+            raise ValueError("Missing required field 'cycle_key'")
+        cycle_key = str(cycle_key_raw).strip()
+        expected_raw = payload.get("expected_generation")
+        expected_generation = int(expected_raw) if expected_raw is not None else None
+        mb_raw = payload.get("micro_batch_size")
+        micro_batch_size = int(mb_raw) if mb_raw is not None else None
+        shard_by_car = bool(payload.get("shard_by_car", False))
+        grouping_raw = _first_present(payload, _GROUPING_FIELDS)
+        grouping = normalize_grouping_mode(str(grouping_raw)) if grouping_raw is not None else "auto"
+        result = self._pipeline.finalize_cycle(
+            cycle_key=cycle_key,
+            expected_generation=expected_generation,
+            micro_batch_size=micro_batch_size,
+            shard_by_car=shard_by_car,
+            grouping=grouping,
+            schedule_context=_extract_schedule_context(payload),
+        )
+        return int(HTTPStatus.OK), result.to_dict()
+
+    def _handle_cycle_detail(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Return one cycle's resume state, fragment audit, and grouping reasons."""
+        cycle_key_raw = _first_present(payload, _CYCLE_KEY_FIELDS)
+        if not cycle_key_raw or not str(cycle_key_raw).strip():
+            raise ValueError("Missing required field 'cycle_key'")
+        return int(HTTPStatus.OK), self._pipeline.get_cycle_state(str(cycle_key_raw).strip())
+
+    def _handle_cycle_list(self, _payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """List all persisted kiln cycles and their latest status."""
+        state = self._pipeline.get_ledger_state()
+        return int(HTTPStatus.OK), {"cycles": state.get("cycles", [])}
+
+    def _handle_grouping_decide(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Evaluate the mixed/separate trade-off policy and audit the verdict."""
+        cycle_key = str(payload.get("cycle_key") or payload.get("cycle_id") or "adhoc").strip()
+        context = CarGroupingContext.from_dict(cycle_key, payload)
+        decision = self._pipeline.decide_car_grouping(context, persist=bool(payload.get("persist", True)))
+        return int(HTTPStatus.OK), decision.to_dict()
+
+    def _handle_grouping_decisions(self, _payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Return the append-only car-grouping decision audit trail."""
+        state = self._pipeline.get_ledger_state()
+        return int(HTTPStatus.OK), {"decisions": state.get("car_grouping_decisions", [])}
 
 
 def build_http_server(
